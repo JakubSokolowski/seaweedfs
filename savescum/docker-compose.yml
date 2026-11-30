@@ -1,0 +1,151 @@
+name: seaweedfs-hunt
+
+services:
+  master:
+    image: chrislusf/seaweedfs:latest
+    user: "0:0"
+    entrypoint: ["/usr/bin/weed"]
+    environment:
+      GODEBUG: "fips140=off"
+      GOMAXPROCS: "1"
+    command:
+      - master
+      - -ip=master
+      - -port=9333
+      - -mdir=/data
+      - -defaultReplication=002
+      - -volumeSizeLimitMB=8
+      - -volumePreallocate=false
+    volumes:
+      - master_data:/data
+    ports:
+      - "9333:9333"
+
+  vol1:
+    image: chrislusf/seaweedfs:latest
+    user: "0:0"
+    entrypoint: ["/usr/bin/weed"]
+    environment:
+      GODEBUG: "fips140=off"
+      GOMAXPROCS: "1"
+    command:
+      - volume
+      - -mserver=master:9333
+      - -ip=vol1
+      - -port=8080
+      - -dir=/data
+      - -max=8
+      - -dataCenter=dc1
+      - -rack=r1
+      - -compactionMBps=0
+    depends_on:
+      master:
+        condition: service_started
+    volumes:
+      - vol1_data:/data
+
+  vol2:
+    image: chrislusf/seaweedfs:latest
+    user: "0:0"
+    entrypoint: ["/usr/bin/weed"]
+    environment:
+      GODEBUG: "fips140=off"
+      GOMAXPROCS: "1"
+    command:
+      - volume
+      - -mserver=master:9333
+      - -ip=vol2
+      - -port=8080
+      - -dir=/data
+      - -max=8
+      - -dataCenter=dc1
+      - -rack=r1
+      - -compactionMBps=0
+    depends_on:
+      master:
+        condition: service_started
+    volumes:
+      - vol2_data:/data
+
+  vol3:
+    image: chrislusf/seaweedfs:latest
+    user: "0:0"
+    entrypoint: ["/usr/bin/weed"]
+    environment:
+      GODEBUG: "fips140=off"
+      GOMAXPROCS: "1"
+    command:
+      - volume
+      - -mserver=master:9333
+      - -ip=vol3
+      - -port=8080
+      - -dir=/data
+      - -max=8
+      - -dataCenter=dc1
+      - -rack=r1
+      - -compactionMBps=0
+    depends_on:
+      master:
+        condition: service_started
+    volumes:
+      - vol3_data:/data
+
+  filer:
+    image: chrislusf/seaweedfs:latest
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c"]
+    environment:
+      GODEBUG: "fips140=off"
+      GOMAXPROCS: "1"
+    command:
+      - "mkdir -p /data/filerldb2 && exec /usr/bin/weed filer -master=master:9333 -ip=filer -port=8888 -defaultReplicaPlacement=002"
+    depends_on:
+      master:
+        condition: service_started
+      vol1:
+        condition: service_started
+      vol2:
+        condition: service_started
+      vol3:
+        condition: service_started
+    volumes:
+      - filer_data:/data
+
+  driver:
+    build:
+      context: ./driver
+      dockerfile: Dockerfile
+    environment:
+      MASTER_URL: "http://master:9333"
+      FILER_URL: "http://filer:8888"
+    depends_on:
+      master:
+        condition: service_started
+      vol1:
+        condition: service_started
+      vol2:
+        condition: service_started
+      vol3:
+        condition: service_started
+      filer:
+        condition: service_started
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+      savescum.faults.initial_delay_ms: "300"
+      savescum.faults.min_interval_ms: "500"
+      savescum.faults.max_interval_ms: "1500"
+      savescum.faults.restart_delay_ms: "150"
+      savescum.faults.clock_jump_min_ms: "2000"
+      savescum.faults.clock_jump_max_ms: "15000"
+      savescum.faults.power_loss_mode: "mixed"
+      savescum.faults.power_loss_volume_mib: "48"
+      savescum.faults.swarm: "true"
+
+volumes:
+  master_data: {}
+  vol1_data: {}
+  vol2_data: {}
+  vol3_data: {}
+  filer_data: {}
