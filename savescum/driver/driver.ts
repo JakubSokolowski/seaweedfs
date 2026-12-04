@@ -91,9 +91,10 @@ async function waitForClusterReady(): Promise<void> {
 }
 
 await waitForClusterReady();
+const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
 sdk.setupComplete();
 await sdk.flush();
-console.log("driver: setup_complete sent, starting SeaweedFS workload");
+console.log(`driver: setup_complete sent, starting SeaweedFS ${prepared.engine} workload`);
 
 // Confirmed replicated volume blobs (002 = 3 copies across vol1, vol2, vol3)
 interface BlobMeta {
@@ -369,28 +370,104 @@ async function opVerify(): Promise<void> {
   }
 }
 
-async function workerLoop(workerId: number): Promise<void> {
+const WORKLOAD_FEATURES = [
+  "volume_upload",
+  "volume_delete",
+  "filer_write",
+  "filer_delete",
+  "vacuum",
+] as const;
+type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
+
+async function workerLoop(
+  workerId: number,
+  enabled: Record<WorkloadFeature, boolean>
+): Promise<void> {
   while (true) {
-    const roll = sdk.randomInt(100);
-    if (roll < 30) {
-      await opVolumeUpload(workerId);
-    } else if (roll < 42) {
-      await opVolumeDelete();
-    } else if (roll < 64) {
-      await opFilerWrite(workerId);
-    } else if (roll < 74) {
-      await opFilerDelete();
-    } else if (roll < 80) {
-      await opVacuum();
-    } else {
-      await opVerify();
-    }
+    const weighted: Array<readonly [number, () => Promise<void>]> = [];
+    if (enabled.volume_upload) weighted.push([30, () => opVolumeUpload(workerId)]);
+    if (enabled.volume_delete) weighted.push([12, () => opVolumeDelete()]);
+    if (enabled.filer_write) weighted.push([22, () => opFilerWrite(workerId)]);
+    if (enabled.filer_delete) weighted.push([10, () => opFilerDelete()]);
+    if (enabled.vacuum) weighted.push([6, () => opVacuum()]);
+    weighted.push([20, () => opVerify()]);
+    const action = sdk.drawWeighted(weighted);
+    await action();
     await Bun.sleep(sdk.randomInt(12) + 4);
   }
 }
 
-const workers: Promise<void>[] = [];
-for (let w = 1; w <= WORKER_COUNT; w++) {
-  workers.push(workerLoop(w));
+if (prepared.engine === "legacy") {
+  sdk.explore("workload_engine", "legacy");
+  const allOn: Record<WorkloadFeature, boolean> = {
+    volume_upload: true,
+    volume_delete: true,
+    filer_write: true,
+    filer_delete: true,
+    vacuum: true,
+  };
+  await Promise.all(
+    Array.from({ length: WORKER_COUNT }, (_, i) => workerLoop(i + 1, allOn))
+  );
+} else if (prepared.engine === "swarm") {
+  sdk.explore("workload_engine", "swarm");
+  const features = sdk.swarmFeatures(WORKLOAD_FEATURES, {
+    minActive: 2,
+    allOnProbability: 0.15,
+    probabilities: { volume_upload: 0.7, filer_write: 0.7 },
+  });
+  await Promise.all(
+    Array.from({ length: WORKER_COUNT }, (_, i) => workerLoop(i + 1, features))
+  );
+} else {
+  await sdk.runWorkload({
+    prepared,
+    stepCount: 1000,
+    initialState: () => ({ step: 0 }),
+    rules: {
+      volume_upload: {
+        weight: 3,
+        apply: async (ctx, s) => {
+          await opVolumeUpload(ctx.drawInt(1, WORKER_COUNT));
+          s.step += 1;
+        },
+      },
+      volume_delete: {
+        weight: 1,
+        apply: async (_ctx, s) => {
+          await opVolumeDelete();
+          s.step += 1;
+        },
+      },
+      filer_write: {
+        weight: 2,
+        apply: async (ctx, s) => {
+          await opFilerWrite(ctx.drawInt(1, WORKER_COUNT));
+          s.step += 1;
+        },
+      },
+      filer_delete: {
+        weight: 1,
+        apply: async (_ctx, s) => {
+          await opFilerDelete();
+          s.step += 1;
+        },
+      },
+      vacuum: {
+        weight: 1,
+        apply: async (_ctx, s) => {
+          await opVacuum();
+          s.step += 1;
+        },
+      },
+    },
+    invariants: {
+      verify: {
+        pauseFaults: true,
+        check: async () => {
+          await opVerify();
+        },
+      },
+    },
+  });
 }
-await Promise.all(workers);
