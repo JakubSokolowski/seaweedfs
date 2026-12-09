@@ -90,7 +90,40 @@ async function waitForClusterReady(): Promise<void> {
   throw new Error("timed out waiting for SeaweedFS cluster");
 }
 
+async function configureFilerFsync(): Promise<void> {
+  // SeaweedFS durability on power loss is opt-in (PR #11943):
+  // - Volume writes/deletes require ?fsync=true.
+  // - Filer writes honor ?fsync=true or a filer.conf path rule with fsync=true.
+  // - Filer HTTP DELETE does not read ?fsync=true from the query string; it only
+  //   syncs LevelDB2 when a matching filer.conf path rule has fsync=true.
+  const conf = JSON.stringify({
+    version: 2,
+    locations: [{ locationPrefix: "/", fsync: true }],
+  });
+  const payload = Buffer.from(conf, "utf8");
+  for (let attempt = 1; attempt <= 20; attempt++) {
+    const status = await uploadBlob(
+      `${FILER_URL}/etc/seaweedfs/filer.conf?fsync=true`,
+      payload,
+      "filer.conf",
+      1500
+    );
+    if (status === 201) {
+      const check = await fetchBytes(`${FILER_URL}/etc/seaweedfs/filer.conf`, undefined, 1000);
+      if (check.ok && check.status === 200 && check.bytes.toString("utf8").includes('"fsync":true')) {
+        // Allow the filer's local metadata subscriber to reload FilerConf before faults start.
+        await Bun.sleep(250);
+        console.log(`driver: configured /etc/seaweedfs/filer.conf with fsync=true attempt=${attempt}`);
+        return;
+      }
+    }
+    await Bun.sleep(100);
+  }
+  throw new Error("failed to configure /etc/seaweedfs/filer.conf with fsync=true");
+}
+
 await waitForClusterReady();
+await configureFilerFsync();
 const prepared = await sdk.prepareWorkload({ defaultEngine: "swarm" });
 sdk.setupComplete();
 await sdk.flush();
@@ -135,7 +168,7 @@ async function opVolumeUpload(workerId: number): Promise<void> {
   const payload = makePayload(`b_${n}_w${workerId}_${sdk.randomU32().toString(16)}`, size);
   const hash = sha256(payload);
 
-  const status = await uploadBlob(`http://${volUrl}/${fid}`, payload, `b_${n}.bin`, 1500);
+  const status = await uploadBlob(`http://${volUrl}/${fid}?fsync=true`, payload, `b_${n}.bin`, 1500);
   if (status === 201) {
     const meta: BlobMeta = { fid, volumeId, hash, len: payload.length, uploadUrl: volUrl };
     if (sdk.randomInt(4) === 0) {
@@ -157,7 +190,7 @@ async function opVolumeDelete(): Promise<void> {
   liveDelBlobs.splice(idx, 1);
 
   const res = await fetchBytes(
-    `http://${meta.uploadUrl}/${meta.fid}`,
+    `http://${meta.uploadUrl}/${meta.fid}?fsync=true`,
     { method: "DELETE" },
     1200
   );
@@ -175,7 +208,7 @@ async function opFilerWrite(workerId: number): Promise<void> {
   const payload = makePayload(`f_${n}_w${workerId}_${sdk.randomU32().toString(16)}`, size);
   const hash = sha256(payload);
 
-  const status = await uploadBlob(`${FILER_URL}${path}`, payload, `f_${n}.bin`, 1500);
+  const status = await uploadBlob(`${FILER_URL}${path}?fsync=true`, payload, `f_${n}.bin`, 1500);
   if (status === 201) {
     if (isSlot) {
       liveFilerSlots.push(path);
