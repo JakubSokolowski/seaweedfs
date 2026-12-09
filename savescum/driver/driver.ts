@@ -14,13 +14,17 @@ async function fetchJson(
   init?: RequestInit,
   timeoutMs = 1200
 ): Promise<{ ok: boolean; status: number; json: Record<string, unknown> | null }> {
+  const signal = AbortSignal.timeout(timeoutMs);
   try {
-    const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    const res = await fetch(url, { ...init, signal });
     let json: Record<string, unknown> | null = null;
     try {
       json = (await res.json()) as Record<string, unknown>;
     } catch {
       json = null;
+    }
+    if (signal.aborted) {
+      return { ok: false, status: 0, json: null };
     }
     return { ok: true, status: res.status, json };
   } catch {
@@ -33,9 +37,20 @@ async function fetchBytes(
   init?: RequestInit,
   timeoutMs = 1200
 ): Promise<{ ok: boolean; status: number; bytes: Buffer }> {
+  const signal = AbortSignal.timeout(timeoutMs);
   try {
-    const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    // Request identity encoding so SeaweedFS decompresses server-side and Bun's
+    // fetch() cannot race AbortSignal.timeout() against async gzip decompression
+    // and resolve res.arrayBuffer() with 0 bytes instead of throwing TimeoutError.
+    const headers = new Headers(init?.headers);
+    if (!headers.has("accept-encoding")) {
+      headers.set("accept-encoding", "identity");
+    }
+    const res = await fetch(url, { ...init, headers, signal });
     const ab = await res.arrayBuffer();
+    if (signal.aborted) {
+      return { ok: false, status: 0, bytes: Buffer.alloc(0) };
+    }
     return { ok: true, status: res.status, bytes: Buffer.from(ab) };
   } catch {
     return { ok: false, status: 0, bytes: Buffer.alloc(0) };
