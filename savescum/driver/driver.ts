@@ -1,5 +1,5 @@
 import * as crypto from "node:crypto";
-import * as sdk from "./savescum.ts";
+import * as sdk from "@jakubsokolowski/savescum";
 
 const MASTER_URL = (process.env.MASTER_URL ?? "http://master:9333").replace(/\/+$/, "");
 const FILER_URL = (process.env.FILER_URL ?? "http://filer:8888").replace(/\/+$/, "");
