@@ -56,6 +56,10 @@ type verifiedNeedle struct {
 	checksum       needle.CRC
 }
 
+func (v *Volume) notLoadedError() error {
+	return fmt.Errorf("volume %d is not loaded: %w", v.Id, errVolumeUnavailable)
+}
+
 // read fills in Needle content by looking up n.Id from NeedleMapper
 func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSizeFn func(size Size)) (count int, err error) {
 	v.dataFileAccessLock.RLock()
@@ -65,9 +69,9 @@ func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSize
 		return 0, err
 	}
 
-	if v.nm == nil {
-		glog.V(0).Infof("volume %d: needle map not loaded; read returns not-found", v.Id)
-		return -1, ErrorNotFound
+	if v.nm == nil || v.DataBackend == nil {
+		glog.V(0).Infof("volume %d: needle map or data backend not loaded; read returns unavailable", v.Id)
+		return 0, v.notLoadedError()
 	}
 
 	nv, ok := v.nm.Get(n.Id)
@@ -156,7 +160,7 @@ func (v *Volume) LookupNeedle(id NeedleId) (size Size, found bool, err error) {
 		return 0, false, err
 	}
 	if v.nm == nil {
-		return 0, false, nil
+		return 0, false, v.notLoadedError()
 	}
 	nv, ok := v.nm.Get(id)
 	if !ok || nv.Offset.IsZero() {
@@ -180,8 +184,9 @@ func (v *Volume) readNeedleMetaAt(n *needle.Needle, offset int64, size int32) (e
 	if err := v.UnavailableError(); err != nil {
 		return err
 	}
-
-	// read deleted needle meta data
+	if v.DataBackend == nil {
+		return v.notLoadedError()
+	}
 	if size < 0 {
 		size = 0
 	}
@@ -380,12 +385,12 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 		}
 		return err
 	}
-	if v.nm == nil {
+	if v.nm == nil || v.DataBackend == nil {
 		if readOption.HasSlowRead {
 			v.dataFileAccessLock.RUnlock()
 		}
-		glog.V(0).Infof("volume %d: needle map not loaded; read returns not-found", v.Id)
-		return ErrorNotFound
+		glog.V(0).Infof("volume %d: needle map or data backend not loaded; read returns unavailable", v.Id)
+		return v.notLoadedError()
 	}
 	nv, ok := v.nm.Get(n.Id)
 	if readOption.HasSlowRead {
@@ -436,10 +441,13 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 	// back for the probe so a compaction commit cannot swap the backend
 	// under it, and resolve the offset the way the streaming loop does.
 	probeHeader := func() error {
+		if err := v.UnavailableError(); err != nil {
+			return err
+		}
+		if v.nm == nil || v.DataBackend == nil {
+			return v.notLoadedError()
+		}
 		if readOption.VolumeRevision != v.SuperBlock.CompactionRevision {
-			if v.nm == nil {
-				return ErrorNotFound
-			}
 			refreshed, found := v.nm.Get(n.Id)
 			if err := v.verifyMovedRecord(n, refreshed, found, readOption); err != nil {
 				return err
@@ -499,15 +507,20 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 				v.dataFileAccessLock.RUnlock()
 				return err
 			}
+			if v.nm == nil || v.DataBackend == nil {
+				v.dataFileAccessLock.RUnlock()
+				glog.V(0).Infof("volume %d: needle map or data backend not loaded mid-read", v.Id)
+				return v.notLoadedError()
+			}
 		}
 		// possibly re-read needle offset if volume is compacted
 		if readOption.VolumeRevision != v.SuperBlock.CompactionRevision {
-			if v.nm == nil {
+			if v.nm == nil || v.DataBackend == nil {
 				if readOption.HasSlowRead {
 					v.dataFileAccessLock.RUnlock()
 				}
-				glog.V(0).Infof("volume %d: needle map not loaded mid-read", v.Id)
-				return ErrorNotFound
+				glog.V(0).Infof("volume %d: needle map or data backend not loaded mid-read", v.Id)
+				return v.notLoadedError()
 			}
 			// the volume is compacted
 			nv, ok = v.nm.Get(n.Id)

@@ -309,9 +309,11 @@ func (v *Volume) CommitCompact() error {
 	// forward; no marker means roll back. Without it, a crash between the
 	// two renames leaves a stale .idx that a later vacuum compacts to empty.
 	if e := v.writeCompactCommitMarker(); e != nil {
+		v.tryRecoverAfterFailedCommit(e)
 		return e
 	}
 	if e := v.applyCompactSwap(); e != nil {
+		v.tryRecoverAfterFailedCommit(e)
 		return e
 	}
 
@@ -330,10 +332,32 @@ func (v *Volume) CommitCompact() error {
 	e := v.load(true, false, v.needleMapKind, 0, v.Version())
 	v.keepLastModifiedTsOnLoad = false
 	if e != nil {
+		if v.tmpNm != nil {
+			v.tmpNm.Close()
+			v.tmpNm = nil
+		}
 		return e
 	}
 	glog.V(3).Infof("Finish committing volume %d", v.Id)
 	return nil
+}
+
+// tryRecoverAfterFailedCommit attempts to reconcile on-disk compaction state
+// and reload the volume after a failed marker write or file swap so transient
+// I/O errors do not strand the volume unloaded. Must be called with
+// dataFileSyncLock and dataFileAccessLock held.
+func (v *Volume) tryRecoverAfterFailedCommit(origErr error) {
+	if v.tmpNm != nil {
+		v.tmpNm.Close()
+		v.tmpNm = nil
+	}
+	if recErr := v.reconcileCompactState(); recErr != nil {
+		glog.Errorf("volume %d: reconcile after failed commit (%v): %v", v.Id, origErr, recErr)
+		return
+	}
+	if loadErr := v.load(true, false, v.needleMapKind, 0, v.Version()); loadErr != nil {
+		glog.Errorf("volume %d: reload after failed commit (%v): %v", v.Id, origErr, loadErr)
+	}
 }
 
 func (v *Volume) compactingError() error {

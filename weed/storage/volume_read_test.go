@@ -39,13 +39,21 @@ func TestReadNeedleNilNeedleMap(t *testing.T) {
 	n := new(needle.Needle)
 	n.Id = types.Uint64ToNeedleId(1)
 
-	if _, err := v.readNeedle(n, &ReadOption{}, nil); err != ErrorNotFound {
-		t.Fatalf("readNeedle: want ErrorNotFound, got %v", err)
+	if _, err := v.readNeedle(n, &ReadOption{}, nil); !errors.Is(err, errVolumeUnavailable) {
+		t.Fatalf("readNeedle: want errVolumeUnavailable, got %v", err)
+	}
+
+	if _, _, err := v.LookupNeedle(n.Id); !errors.Is(err, errVolumeUnavailable) {
+		t.Fatalf("LookupNeedle: want errVolumeUnavailable, got %v", err)
 	}
 
 	err = v.readNeedleDataInto(n, &ReadOption{ReadBufferSize: 1024}, &bytes.Buffer{}, 0, 0)
-	if err != ErrorNotFound {
-		t.Fatalf("readNeedleDataInto: want ErrorNotFound, got %v", err)
+	if !errors.Is(err, errVolumeUnavailable) {
+		t.Fatalf("readNeedleDataInto: want errVolumeUnavailable, got %v", err)
+	}
+
+	if _, err := v.syncDelete(n, true); !errors.Is(err, errVolumeUnavailable) {
+		t.Fatalf("syncDelete: want errVolumeUnavailable, got %v", err)
 	}
 }
 

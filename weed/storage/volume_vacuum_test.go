@@ -1110,3 +1110,45 @@ func TestCompactByIndexChecksTtlVolume(t *testing.T) {
 		}
 	}
 }
+
+func TestCommitCompactFailureDoesNotReturnNotFound(t *testing.T) {
+	dir := t.TempDir()
+	v, err := NewVolume(dir, dir, "", 1, NeedleMapInMemory, &super_block.ReplicaPlacement{}, &needle.TTL{}, 0, needle.GetCurrentVersion(), 0, 0)
+	if err != nil {
+		t.Fatalf("volume creation: %v", err)
+	}
+	defer v.Close()
+	for i := uint64(1); i <= 4; i++ {
+		if _, _, _, err := v.writeNeedle2(newRandomNeedle(i), true, false, false); err != nil {
+			t.Fatalf("write needle %d: %v", i, err)
+		}
+	}
+	if err := v.CompactByIndex(nil); err != nil {
+		t.Fatalf("CompactByIndex: %v", err)
+	}
+
+	// Force writeCompactCommitMarker and immediate recovery to fail by placing
+	// a non-empty directory at the .cpc marker path.
+	cpcDir := v.FileName(".cpc")
+	if err := os.Mkdir(cpcDir, 0755); err != nil {
+		t.Fatalf("mkdir .cpc: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cpcDir, "blocker"), []byte("x"), 0644); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+
+	if err := v.CommitCompact(); err == nil {
+		t.Fatal("expected CommitCompact to fail when .cpc path is blocked")
+	}
+
+	n := &needle.Needle{Id: types.Uint64ToNeedleId(1)}
+	if _, err := v.readNeedle(n, nil, nil); !errors.Is(err, errVolumeUnavailable) || errors.Is(err, ErrorNotFound) {
+		t.Fatalf("readNeedle after failed CommitCompact: got %v, want errVolumeUnavailable (not ErrorNotFound)", err)
+	}
+	if _, _, err := v.LookupNeedle(n.Id); !errors.Is(err, errVolumeUnavailable) {
+		t.Fatalf("LookupNeedle after failed CommitCompact: got %v, want errVolumeUnavailable", err)
+	}
+	if _, err := v.syncDelete(n, true); !errors.Is(err, errVolumeUnavailable) {
+		t.Fatalf("syncDelete after failed CommitCompact: got %v, want errVolumeUnavailable", err)
+	}
+}

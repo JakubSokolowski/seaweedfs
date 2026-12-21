@@ -463,8 +463,8 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 		return 0, fmt.Errorf("volume %d is read only", v.Id)
 	}
 
-	if v.nm == nil {
-		return 0, nil
+	if v.nm == nil || v.DataBackend == nil {
+		return 0, fmt.Errorf("volume %d is closed: %w", v.Id, errVolumeUnavailable)
 	}
 
 	if !fsync {
