@@ -10,7 +10,67 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
+
+// createNewDataFile creates a new volume .dat file with a crash-durable
+// superblock. Writing the superblock to a temporary file, fsyncing it,
+// renaming it into place, and fsyncing the parent directory ensures a power
+// loss or I/O error can never leave a live .dat file with a zeroed/torn
+// superblock (version 0).
+func (v *Volume) createNewDataFile(preallocate int64, ver needle.Version) error {
+	if !v.SuperBlock.Initialized() {
+		return fmt.Errorf("volume %s not initialized", v.FileName(".dat"))
+	}
+	if !needle.IsSupportedVersion(ver) {
+		return fmt.Errorf("volume super block version %d is not supported", ver)
+	}
+	datPath := v.FileName(".dat")
+	if v.MemoryMapMaxSizeMb > 0 {
+		var err error
+		v.DataBackend, err = backend.CreateVolumeFile(datPath, preallocate, v.MemoryMapMaxSizeMb)
+		if err != nil {
+			return datFileLoadError(datPath, err)
+		}
+		return v.maybeWriteSuperBlock(ver)
+	}
+
+	tmpPath := datPath + ".tmp"
+	tmpBackend, err := backend.CreateVolumeFile(tmpPath, preallocate, 0)
+	if err != nil {
+		return datFileLoadError(datPath, err)
+	}
+	v.SuperBlock.Version = ver
+	if _, err = tmpBackend.WriteAt(v.SuperBlock.Bytes(), 0); err != nil {
+		tmpBackend.Close()
+		os.Remove(tmpPath)
+		return fmt.Errorf("write super block %s: %w", datPath, err)
+	}
+	if err = tmpBackend.Sync(); err != nil {
+		tmpBackend.Close()
+		os.Remove(tmpPath)
+		return fmt.Errorf("sync super block %s: %w", datPath, err)
+	}
+	if err = tmpBackend.Close(); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("close super block %s: %w", datPath, err)
+	}
+	if err = os.Rename(tmpPath, datPath); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("rename %s to %s: %w", tmpPath, datPath, err)
+	}
+	if v.dir != "" {
+		if err = util.FsyncDir(v.dir); err != nil {
+			return fmt.Errorf("sync volume dir %s: %w", v.dir, err)
+		}
+	}
+	dataFile, err := backend.OpenVolumeFile(datPath, os.O_RDWR)
+	if err != nil {
+		return datFileLoadError(datPath, err)
+	}
+	v.DataBackend = backend.NewDiskFile(dataFile)
+	return nil
+}
 
 func (v *Volume) maybeWriteSuperBlock(ver needle.Version) error {
 
@@ -36,6 +96,14 @@ func (v *Volume) maybeWriteSuperBlock(ver needle.Version) error {
 					v.noWriteCanDelete = false
 					v.noWriteLock.Unlock()
 				}
+			}
+		}
+		if e == nil {
+			if e = v.DataBackend.Sync(); e != nil {
+				return e
+			}
+			if v.dir != "" {
+				e = util.FsyncDir(v.dir)
 			}
 		}
 	}

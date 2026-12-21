@@ -1,0 +1,14 @@
+FROM golang:1.27-alpine AS builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY telemetry ./telemetry
+COPY weed ./weed
+RUN cd weed && CGO_ENABLED=0 go build -ldflags "-s -w" -o /usr/bin/weed .
+
+FROM alpine:3.23
+COPY --from=builder /usr/bin/weed /usr/bin/weed
+COPY docker/filer.toml /etc/seaweedfs/filer.toml
+RUN mkdir -p /data/filerldb2
+WORKDIR /data
+ENTRYPOINT ["/usr/bin/weed"]

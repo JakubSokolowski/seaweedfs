@@ -143,6 +143,7 @@ func (v *Volume) reopenIdxForWriteLocked() error {
 func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind NeedleMapKind, preallocate int64, ver needle.Version) (err error) {
 	v.loadGeneration.Store(volumeLoads.Add(1))
 	alreadyHasSuperBlock := false
+	superBlockWritten := false
 
 	hasLoadedVolume := false
 	defer func() {
@@ -223,7 +224,10 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 		v.DataBackend = backend.NewDiskFile(dataFile)
 	} else {
 		if createDatIfMissing {
-			v.DataBackend, err = backend.CreateVolumeFile(v.FileName(".dat"), preallocate, v.MemoryMapMaxSizeMb)
+			if err = v.createNewDataFile(preallocate, ver); err != nil {
+				return err
+			}
+			superBlockWritten = true
 		} else {
 			return fmt.Errorf("volume data file %s does not exist", v.FileName(".dat"))
 		}
@@ -238,7 +242,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 		err = v.readSuperBlock()
 		if err == nil {
 			if !needle.IsSupportedVersion(v.SuperBlock.Version) {
-				glog.Fatalf("Unsupported volume %d version %v", v.Id, v.SuperBlock.Version)
+				return fmt.Errorf("unsupported volume %d version %v", v.Id, v.SuperBlock.Version)
 			}
 			v.volumeInfo.Version = uint32(v.SuperBlock.Version)
 		}
@@ -249,7 +253,7 @@ func (v *Volume) load(alsoLoadIndex bool, createDatIfMissing bool, needleMapKind
 			remoteSuperBlockErr = err
 			err = nil
 		}
-	} else {
+	} else if !superBlockWritten {
 		if !v.SuperBlock.Initialized() {
 			return fmt.Errorf("volume %s not initialized", v.FileName(".dat"))
 		}
