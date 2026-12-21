@@ -23,6 +23,7 @@ import (
 type failingStorage struct {
 	storage.Storage
 	fail         atomic.Bool
+	failSync     atomic.Bool
 	failOpen     atomic.Bool
 	probeStarted chan struct{}
 	probeRelease chan struct{}
@@ -53,6 +54,13 @@ func (w *failingWriter) Write(p []byte) (int, error) {
 		return 0, syscall.ENOSPC
 	}
 	return w.Writer.Write(p)
+}
+
+func (w *failingWriter) Sync() error {
+	if w.s.failSync.Load() {
+		return syscall.EIO
+	}
+	return w.Writer.Sync()
 }
 
 func openFailing(t *testing.T) (*DB, *failingStorage) {
