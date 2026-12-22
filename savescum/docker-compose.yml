@@ -1,8 +1,12 @@
 name: seaweedfs-hunt
 
+x-weed-build: &weed-build
+  context: ..
+  dockerfile: savescum/Dockerfile.weed
+
 services:
   master:
-    image: chrislusf/seaweedfs:latest
+    build: *weed-build
     user: "0:0"
     entrypoint: ["/usr/bin/weed"]
     environment:
@@ -22,7 +26,7 @@ services:
       - "9333:9333"
 
   vol1:
-    image: chrislusf/seaweedfs:latest
+    build: *weed-build
     user: "0:0"
     entrypoint: ["/usr/bin/weed"]
     environment:
@@ -45,7 +49,7 @@ services:
       - vol1_data:/data
 
   vol2:
-    image: chrislusf/seaweedfs:latest
+    build: *weed-build
     user: "0:0"
     entrypoint: ["/usr/bin/weed"]
     environment:
@@ -68,7 +72,7 @@ services:
       - vol2_data:/data
 
   vol3:
-    image: chrislusf/seaweedfs:latest
+    build: *weed-build
     user: "0:0"
     entrypoint: ["/usr/bin/weed"]
     environment:
@@ -91,7 +95,7 @@ services:
       - vol3_data:/data
 
   filer:
-    image: chrislusf/seaweedfs:latest
+    build: *weed-build
     user: "0:0"
     entrypoint: ["/bin/sh", "-c"]
     environment:

@@ -1,0 +1,19 @@
+# Builds the weed binary from this checkout so a Savescum run tests the code at
+# the run's commit instead of a prebuilt registry image.
+FROM golang:1.27-alpine AS builder
+ENV CGO_ENABLED=0 GOTOOLCHAIN=auto
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY weed ./weed
+COPY telemetry ./telemetry
+COPY test ./test
+RUN cd weed && go build -trimpath -ldflags "-s -w -extldflags -static" -o /out/weed .
+
+FROM alpine:3.23
+RUN apk add --no-cache ca-certificates \
+    && mkdir -p /etc/seaweedfs /data/filerldb2
+COPY --from=builder /out/weed /usr/bin/weed
+COPY docker/filer.toml /etc/seaweedfs/filer.toml
+WORKDIR /data
+ENTRYPOINT ["/usr/bin/weed"]
