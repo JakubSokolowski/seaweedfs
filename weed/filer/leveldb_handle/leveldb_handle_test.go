@@ -23,6 +23,7 @@ import (
 type failingStorage struct {
 	storage.Storage
 	fail         atomic.Bool
+	failSync     atomic.Bool
 	failOpen     atomic.Bool
 	probeStarted chan struct{}
 	probeRelease chan struct{}
@@ -53,6 +54,13 @@ func (w *failingWriter) Write(p []byte) (int, error) {
 		return 0, syscall.ENOSPC
 	}
 	return w.Writer.Write(p)
+}
+
+func (w *failingWriter) Sync() error {
+	if w.s.failSync.Load() {
+		return syscall.EIO
+	}
+	return w.Writer.Sync()
 }
 
 func openFailing(t *testing.T) (*DB, *failingStorage) {
@@ -103,6 +111,69 @@ func TestWriteRecoversOnceStorageRecovers(t *testing.T) {
 	expectValue(t, db, "a", "1")
 	if _, err := db.Get([]byte("c"), nil); err != leveldb.ErrNotFound {
 		t.Fatalf("get deleted key: %v", err)
+	}
+}
+
+// A record whose sync failed stays in the journal, so a replay applies it. A
+// write acknowledged after it on the same journal would get the same sequence
+// number and be skipped by that replay.
+func TestAcknowledgedWriteSurvivesReplayAfterFailedSync(t *testing.T) {
+	syncWrite := &opt.WriteOptions{Sync: true}
+	db, st := openFailing(t)
+	if err := db.Put([]byte("a"), []byte("1"), syncWrite); err != nil {
+		t.Fatal(err)
+	}
+
+	st.failSync.Store(true)
+	if err := db.Put([]byte("b"), []byte("2"), syncWrite); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("put while sync fails: %v", err)
+	}
+	expectValue(t, db, "a", "1")
+	st.failSync.Store(false)
+
+	if err := db.Delete([]byte("a"), syncWrite); err != nil {
+		t.Fatalf("delete after storage recovered: %v", err)
+	}
+	if !db.reopen(db.db, nil) {
+		t.Fatal("reopen failed")
+	}
+	if _, err := db.Get([]byte("a"), nil); err != leveldb.ErrNotFound {
+		t.Fatalf("get of a key whose delete was acknowledged: %v", err)
+	}
+}
+
+func TestFailedSyncFailsWritesUntilReopen(t *testing.T) {
+	for name, o := range map[string]*opt.Options{
+		"same journal": nil,
+		// Every write that finds the memdb in use moves to a new journal.
+		"rotated journal": {WriteBuffer: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			syncWrite := &opt.WriteOptions{Sync: true}
+			_, st := openFailing(t)
+			st.Storage = storage.NewMemStorage()
+			db, err := Open(st, o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			reopenInterval = time.Hour
+			st.failSync.Store(true)
+			if err := db.Put([]byte("a"), []byte("1"), syncWrite); !errors.Is(err, syscall.EIO) {
+				t.Fatalf("put while sync fails: %v", err)
+			}
+			st.failSync.Store(false)
+			for _, wo := range []*opt.WriteOptions{syncWrite, nil} {
+				if err := db.Put([]byte("b"), []byte("2"), wo); !errors.Is(err, syscall.EIO) {
+					t.Fatalf("put within the reopen interval, options %v: %v", wo, err)
+				}
+			}
+			db.nextReopen.Store(0)
+			if err := db.Put([]byte("b"), []byte("2"), syncWrite); err != nil {
+				t.Fatalf("put after the reopen interval: %v", err)
+			}
+			expectValue(t, db, "b", "2")
+		})
 	}
 }
 

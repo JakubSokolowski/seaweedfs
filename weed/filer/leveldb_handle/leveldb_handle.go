@@ -1,7 +1,8 @@
 // Package leveldb_handle wraps a goleveldb database so a write that fails on
 // a storage error or a corrupted table reopens it. goleveldb latches the first
 // journal write error, and the first corruption a compaction reads, and
-// returns it for every later write until the database is reopened. Corruption
+// returns it for every later write until the database is reopened;
+// journalLatch does the same for a journal sync error. Corruption
 // reopens through leveldb.Recover, which drops the damaged blocks; a plain
 // open would load the same table and fail again.
 package leveldb_handle
@@ -75,6 +76,7 @@ func Open(stor storage.Storage, o *opt.Options) (*DB, error) {
 }
 
 func open(stor storage.Storage, o *opt.Options, cause error) (*leveldb.DB, error) {
+	stor = &journalLatch{Storage: stor}
 	if !leveldb_errors.IsCorrupted(cause) {
 		db, err := leveldb.Open(stor, o)
 		if !leveldb_errors.IsCorrupted(err) {
