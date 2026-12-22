@@ -78,6 +78,25 @@ func reopenCountingVolume(t *testing.T, v *Volume) *Volume {
 	return reloaded
 }
 
+// operatorClearsUnavailable checks that a failed .dat fsync left the volume
+// unavailable, then models the manual step that returns it to service once its
+// .dat/.idx pair is verified: the marker goes and the in-memory state is
+// cleared. Tests use it to check what the rollback itself left on disk.
+func operatorClearsUnavailable(t *testing.T, v *Volume) {
+	t.Helper()
+	require.ErrorIs(t, v.UnavailableError(), errVolumeUnavailable, "a failed .dat fsync must make the volume unavailable")
+	require.NoError(t, os.Remove(v.FileName(".unavailable")))
+	v.noWriteLock.Lock()
+	v.ioUnavailable = false
+	v.ioUnavailableError = ""
+	v.noWriteOrDelete = false
+	v.noWriteLock.Unlock()
+	v.resetIoErrorState()
+	if v.volumeInfo != nil {
+		require.NoError(t, v.PersistReadOnly(false, false))
+	}
+}
+
 // A durable write reaching a stopping server used to silently drop its fsync,
 // so the ack promised durability the .dat did not have. It now flushes inline
 // instead of queueing on the batch worker that is winding down.
@@ -132,6 +151,12 @@ func TestWriteNeedle2TruncatesWhenInlineFsyncFails(t *testing.T) {
 
 	counting.syncErr = nil
 	readBack := new(needle.Needle)
+	readBack.Id = kept.Id
+	_, err = v.readNeedle(readBack, nil, nil)
+	require.ErrorIs(t, err, errVolumeUnavailable, "a volume whose fsync failed must not serve reads")
+
+	operatorClearsUnavailable(t, v)
+	readBack = new(needle.Needle)
 	readBack.Id = kept.Id
 	_, err = v.readNeedle(readBack, nil, nil)
 	require.NoError(t, err, "the surviving needle must still be readable")
@@ -211,7 +236,8 @@ func TestWriteNeedle2RollsBackBatchFsyncFailureAndReloadsNewNeedle(t *testing.T)
 	readBack.Id = fresh.Id
 	_, err = reloaded.readNeedle(readBack, nil, nil)
 	require.Error(t, err, "the failed batch must not be readable after reload")
-	require.False(t, reloaded.IsReadOnly(), "a completed rollback should keep the volume healthy")
+	require.ErrorIs(t, reloaded.UnavailableError(), errVolumeUnavailable,
+		"a failed .dat fsync keeps the volume unavailable across a reload")
 }
 
 func TestWriteNeedle2RollsBackBatchFsyncFailureAndReloadsOverwrite(t *testing.T) {
@@ -233,6 +259,7 @@ func TestWriteNeedle2RollsBackBatchFsyncFailureAndReloadsOverwrite(t *testing.T)
 	require.Equal(t, keptEntry.Offset, now.Offset)
 	require.Equal(t, keptEntry.Size, now.Size)
 
+	operatorClearsUnavailable(t, v)
 	reloaded := reopenCountingVolume(t, v)
 	readBack := new(needle.Needle)
 	readBack.Id = kept.Id
@@ -256,6 +283,7 @@ func TestBatchDeleteRollsBackOnFsyncFailure(t *testing.T) {
 	_, _, _, err = deleteRequest.WaitComplete()
 	require.Error(t, err)
 
+	operatorClearsUnavailable(t, v)
 	readBack := new(needle.Needle)
 	readBack.Id = kept.Id
 	_, err = v.readNeedle(readBack, nil, nil)
@@ -334,6 +362,7 @@ func TestMixedBatchSyncFailureRollsBackAsOneUnit(t *testing.T) {
 		require.Error(t, err, "every request in a failed batch must fail")
 	}
 
+	operatorClearsUnavailable(t, v)
 	readBack := new(needle.Needle)
 	readBack.Id = overwritten.Id
 	_, err = v.readNeedle(readBack, nil, nil)
@@ -417,6 +446,7 @@ func TestBatchFsyncRollbackWithLevelDbMapper(t *testing.T) {
 	_, _, _, err = v.writeNeedle2(fixedNeedle(17, "leveldb-new"), true, true, false)
 	require.Error(t, err)
 
+	operatorClearsUnavailable(t, v)
 	readBack := new(needle.Needle)
 	readBack.Id = kept.Id
 	_, err = v.readNeedle(readBack, nil, nil)
@@ -448,26 +478,27 @@ func TestBatchFsyncRollbackRestoresOriginalValueAfterRepeatedNeedleId(t *testing
 	}
 	v.processBatch(requests)
 
-	// A repeated needle id starts a new batch run, so the second write syncs
-	// on its own: the first run rolls back to "original-value" and the second
-	// write lands as a normal sequential overwrite.
+	// A repeated needle id starts a new batch run. The first run's failed
+	// sync rolls back to "original-value" and makes the volume unavailable,
+	// so the second run is refused rather than written.
 	_, _, _, err = requests[0].WaitComplete()
 	require.Error(t, err)
 	_, _, _, err = requests[1].WaitComplete()
-	require.NoError(t, err)
+	require.ErrorContains(t, err, "is unavailable")
 
+	operatorClearsUnavailable(t, v)
 	readBack := new(needle.Needle)
 	readBack.Id = kept.Id
 	_, err = v.readNeedle(readBack, nil, nil)
 	require.NoError(t, err)
-	require.Equal(t, []byte("second-failed-value"), readBack.Data)
+	require.Equal(t, []byte("original-value"), readBack.Data)
 
 	reloaded := reopenCountingVolume(t, v)
 	readBack = new(needle.Needle)
 	readBack.Id = kept.Id
 	_, err = reloaded.readNeedle(readBack, nil, nil)
 	require.NoError(t, err)
-	require.Equal(t, []byte("second-failed-value"), readBack.Data)
+	require.Equal(t, []byte("original-value"), readBack.Data)
 }
 
 // Rolling back a first-time write must not leave a tombstoned map entry: the
@@ -482,6 +513,7 @@ func TestBatchRollbackLeavesNoPhantomMapping(t *testing.T) {
 	_, _, _, err := v.writeNeedle2(fresh, true, true, false)
 	require.Error(t, err)
 
+	operatorClearsUnavailable(t, v)
 	_, _, _, err = v.writeNeedle2(fresh, true, true, false)
 	require.NoError(t, err, "rewriting a rolled-back needle must succeed")
 
@@ -739,6 +771,53 @@ func TestDurableDeleteIndexFailureStopsWrites(t *testing.T) {
 			_, err = reloaded.readNeedle(readBack, nil, nil)
 			require.False(t, err == nil && string(readBack.Data) == "payload",
 				"the deleted needle must not come back on reload")
+		})
+	}
+}
+
+// A failed .dat fsync leaves the volume unavailable whichever durable path
+// hit it, even when truncating the unflushed bytes away succeeded: the kernel
+// does not say which earlier pages reached the disk, so the copy stops serving
+// reads, which then fail rather than report "not found", and takes no writes.
+func TestFailedDatFsyncMakesVolumeUnavailable(t *testing.T) {
+	cases := []struct {
+		name string
+		fail func(v *Volume) error
+	}{
+		{"inline write", func(v *Volume) error {
+			_, _, _, err := v.writeNeedle2(fixedNeedle(2, "unflushed"), true, true, true)
+			return err
+		}},
+		{"batch write", func(v *Volume) error {
+			_, _, _, err := v.writeNeedle2(fixedNeedle(2, "unflushed"), true, true, false)
+			return err
+		}},
+		{"inline delete", func(v *Volume) error {
+			_, err := v.syncDelete(fixedNeedle(1, ""), true)
+			return err
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v, counting := newCountingVolume(t)
+			_, _, _, err := v.writeNeedle2(fixedNeedle(1, "acked"), true, true, true)
+			require.NoError(t, err)
+
+			counting.syncErr = errors.New("disk went away")
+			counting.syncErrOnce = true
+			require.Error(t, tc.fail(v))
+			require.Zero(t, counting.truncateErr, "the rollback itself succeeded")
+
+			require.ErrorIs(t, v.UnavailableError(), errVolumeUnavailable)
+			readBack := new(needle.Needle)
+			readBack.Id = types.Uint64ToNeedleId(1)
+			_, err = v.readNeedle(readBack, nil, nil)
+			require.ErrorIs(t, err, errVolumeUnavailable)
+			require.False(t, errors.Is(err, ErrorNotFound))
+			_, _, _, err = v.writeNeedle2(fixedNeedle(3, "later"), true, true, true)
+			require.Error(t, err, "an unavailable volume takes no writes")
+			_, _, quarantined := v.getIoErrorState()
+			require.True(t, quarantined, "an unavailable volume leaves the heartbeat")
 		})
 	}
 }

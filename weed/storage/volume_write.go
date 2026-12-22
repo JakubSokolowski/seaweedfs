@@ -239,6 +239,7 @@ func (v *Volume) syncWrite(n *needle.Needle, checkCookie bool, fsync bool) (offs
 					v.DataBackend.Name(), end, te))
 			}
 		}
+		v.markUnavailableAfterFailedSync(syncErr)
 		return 0, 0, false, syncErr
 	}
 	if !isUnchanged {
@@ -262,6 +263,22 @@ func (v *Volume) syncWrite(n *needle.Needle, checkCookie bool, fsync bool) (offs
 	}
 	v.dataFileAccessLock.Lock()
 	return
+}
+
+// markUnavailableAfterFailedSync stops the volume serving after a failed .dat
+// fsync, even when the truncate rolled the unflushed append back. A failed
+// fsync says nothing about which earlier pages reached the disk, and a later
+// fsync can succeed without writing them: a replica kept serving here was
+// seen to lose, after a later read error, the super block and needles it had
+// acknowledged with a successful fsync, and then answer "not found" for them.
+// Unavailable, it answers reads with an error, takes no writes and leaves the
+// heartbeat, so clients and the master use the other copies until this one is
+// verified. A volume already unavailable keeps its first reason.
+func (v *Volume) markUnavailableAfterFailedSync(syncErr error) {
+	if v.UnavailableError() != nil {
+		return
+	}
+	v.markIoUnavailable(fmt.Errorf("fsync %s failed: %w", v.FileName(".dat"), syncErr))
 }
 
 // syncTakenBack flushes the tombstones dropCancelledWrite appended after the
@@ -497,6 +514,7 @@ func (v *Volume) syncDelete(n *needle.Needle, fsync bool) (Size, error) {
 					v.DataBackend.Name(), end, te))
 			}
 		}
+		v.markUnavailableAfterFailedSync(syncErr)
 		return 0, syncErr
 	}
 	if tombstoned {
@@ -701,6 +719,7 @@ func (v *Volume) processBatchRun(run []*needle.AsyncRequest) {
 				fmt.Errorf("truncate %s to %d: %w", v.DataBackend.Name(), end, te))
 			v.markIoUnavailable(batchErr)
 		}
+		v.markUnavailableAfterFailedSync(syncErr)
 		for i := 0; i < len(run); i++ {
 			run[i].UpdateResult(0, 0, false, batchErr)
 		}
