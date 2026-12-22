@@ -40,6 +40,18 @@ func isSkippableNeedleReadError(err error) bool {
 		errors.Is(err, needle.ErrorCorrupted)
 }
 
+// mayDropUnreadableNeedle reports whether compaction may drop a live index
+// entry whose record cannot be read back. An entry whose record runs past the
+// end of the .dat (a write that never reached it) is dropped as before. An
+// unreadable record inside the .dat is only dropped on an unreplicated volume:
+// on a replicated one the other copies still serve the needle, and dropping
+// the entry would make this copy answer "not found" for it instead of the
+// read error that sends clients to those copies. The compaction fails then,
+// and the volume is not vacuumed until this copy is repaired.
+func mayDropUnreadableNeedle(rp *super_block.ReplicaPlacement, recordEnd, datSize int64) bool {
+	return recordEnd > datSize || rp == nil || rp.GetCopyCount() <= 1
+}
+
 // isVacuumTtlExpired applies the volume TTL when the volume has one, and
 // otherwise the needle's own TTL the way reads do.
 func isVacuumTtlExpired(n *needle.Needle, volumeTtl *needle.TTL, now time.Time) bool {
@@ -918,6 +930,10 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 	}
 	srcDatBackend = backend.NewDiskFile(dataFile)
 	defer srcDatBackend.Close()
+	srcDatSize, _, err := srcDatBackend.GetStat()
+	if err != nil {
+		return err
+	}
 
 	now := time.Now()
 
@@ -952,6 +968,11 @@ func (v *Volume) copyDataBasedOnIndexFile(opts *CompactOptions) (err error) {
 			// away data that might come back on retry. See issue #8928.
 			if !isSkippableNeedleReadError(err) {
 				return fmt.Errorf("cannot hydrate needle from file: %w", err)
+			}
+			recordEnd := offset.ToActualOffset() + needle.GetActualSize(size, opts.version)
+			if !mayDropUnreadableNeedle(opts.superBlock.ReplicaPlacement, recordEnd, srcDatSize) {
+				return fmt.Errorf("volume %d is replicated and needle %d at offset %d is unreadable: %w",
+					v.Id, value.Key, offset.ToActualOffset(), err)
 			}
 			unreadable.add(size)
 			glog.Errorf("vacuum volume %d: dropping unreadable needle key=%d offset=%d size=%d: %v",
