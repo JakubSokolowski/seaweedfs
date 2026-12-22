@@ -39,13 +39,20 @@ func TestReadNeedleNilNeedleMap(t *testing.T) {
 	n := new(needle.Needle)
 	n.Id = types.Uint64ToNeedleId(1)
 
-	if _, err := v.readNeedle(n, &ReadOption{}, nil); err != ErrorNotFound {
-		t.Fatalf("readNeedle: want ErrorNotFound, got %v", err)
+	// The volume cannot tell whether it holds the needle, so a read must fail
+	// rather than report not-found: a not-found answer is served as a 404,
+	// which says this replica lost the needle.
+	if _, err := v.readNeedle(n, &ReadOption{}, nil); err == nil || errors.Is(err, ErrorNotFound) || !errors.Is(err, errVolumeUnavailable) {
+		t.Fatalf("readNeedle: want a volume-unavailable error, got %v", err)
 	}
 
 	err = v.readNeedleDataInto(n, &ReadOption{ReadBufferSize: 1024}, &bytes.Buffer{}, 0, 0)
-	if err != ErrorNotFound {
-		t.Fatalf("readNeedleDataInto: want ErrorNotFound, got %v", err)
+	if err == nil || errors.Is(err, ErrorNotFound) || !errors.Is(err, errVolumeUnavailable) {
+		t.Fatalf("readNeedleDataInto: want a volume-unavailable error, got %v", err)
+	}
+
+	if _, found, err := v.LookupNeedle(n.Id); found || !errors.Is(err, errVolumeUnavailable) {
+		t.Fatalf("LookupNeedle: want a volume-unavailable error, got found=%v err=%v", found, err)
 	}
 }
 

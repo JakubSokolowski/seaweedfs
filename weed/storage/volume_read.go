@@ -56,6 +56,16 @@ type verifiedNeedle struct {
 	checksum       needle.CRC
 }
 
+// needleMapNotLoadedError is what a read gets from a volume whose needle map
+// is closed, e.g. after a vacuum commit failed to reload it. The volume cannot
+// tell whether it holds the needle, so this must not be ErrorNotFound: a 404
+// from one replica reads as that replica having lost the needle, while an
+// error makes the client try another replica.
+func (v *Volume) needleMapNotLoadedError() error {
+	glog.V(0).Infof("volume %d: needle map not loaded; read fails", v.Id)
+	return fmt.Errorf("volume %d needle map not loaded: %w", v.Id, errVolumeUnavailable)
+}
+
 // read fills in Needle content by looking up n.Id from NeedleMapper
 func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSizeFn func(size Size)) (count int, err error) {
 	v.dataFileAccessLock.RLock()
@@ -66,8 +76,7 @@ func (v *Volume) readNeedle(n *needle.Needle, readOption *ReadOption, onReadSize
 	}
 
 	if v.nm == nil {
-		glog.V(0).Infof("volume %d: needle map not loaded; read returns not-found", v.Id)
-		return -1, ErrorNotFound
+		return -1, v.needleMapNotLoadedError()
 	}
 
 	nv, ok := v.nm.Get(n.Id)
@@ -156,7 +165,7 @@ func (v *Volume) LookupNeedle(id NeedleId) (size Size, found bool, err error) {
 		return 0, false, err
 	}
 	if v.nm == nil {
-		return 0, false, nil
+		return 0, false, v.needleMapNotLoadedError()
 	}
 	nv, ok := v.nm.Get(id)
 	if !ok || nv.Offset.IsZero() {
@@ -384,8 +393,7 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 		if readOption.HasSlowRead {
 			v.dataFileAccessLock.RUnlock()
 		}
-		glog.V(0).Infof("volume %d: needle map not loaded; read returns not-found", v.Id)
-		return ErrorNotFound
+		return v.needleMapNotLoadedError()
 	}
 	nv, ok := v.nm.Get(n.Id)
 	if readOption.HasSlowRead {
@@ -438,7 +446,7 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 	probeHeader := func() error {
 		if readOption.VolumeRevision != v.SuperBlock.CompactionRevision {
 			if v.nm == nil {
-				return ErrorNotFound
+				return v.needleMapNotLoadedError()
 			}
 			refreshed, found := v.nm.Get(n.Id)
 			if err := v.verifyMovedRecord(n, refreshed, found, readOption); err != nil {
@@ -506,8 +514,7 @@ func (v *Volume) streamNeedleData(n *needle.Needle, readOption *ReadOption, writ
 				if readOption.HasSlowRead {
 					v.dataFileAccessLock.RUnlock()
 				}
-				glog.V(0).Infof("volume %d: needle map not loaded mid-read", v.Id)
-				return ErrorNotFound
+				return v.needleMapNotLoadedError()
 			}
 			// the volume is compacted
 			nv, ok = v.nm.Get(n.Id)
