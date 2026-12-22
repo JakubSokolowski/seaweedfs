@@ -145,8 +145,9 @@ func TestAcknowledgedWriteSurvivesReplayAfterFailedSync(t *testing.T) {
 func TestFailedSyncFailsWritesUntilReopen(t *testing.T) {
 	for name, o := range map[string]*opt.Options{
 		"same journal": nil,
-		// Every write that finds the memdb in use moves to a new journal.
-		"rotated journal": {WriteBuffer: 1},
+		// The large write after the failure does not fit next to "seed" in the
+		// memdb, so it moves to a new journal.
+		"rotated journal": {WriteBuffer: 64},
 	} {
 		t.Run(name, func(t *testing.T) {
 			syncWrite := &opt.WriteOptions{Sync: true}
@@ -158,21 +159,26 @@ func TestFailedSyncFailsWritesUntilReopen(t *testing.T) {
 			}
 			defer db.Close()
 			reopenInterval = time.Hour
+			large := strings.Repeat("2", 100)
+			if err := db.Put([]byte("seed"), []byte("0"), syncWrite); err != nil {
+				t.Fatal(err)
+			}
 			st.failSync.Store(true)
 			if err := db.Put([]byte("a"), []byte("1"), syncWrite); !errors.Is(err, syscall.EIO) {
 				t.Fatalf("put while sync fails: %v", err)
 			}
 			st.failSync.Store(false)
 			for _, wo := range []*opt.WriteOptions{syncWrite, nil} {
-				if err := db.Put([]byte("b"), []byte("2"), wo); !errors.Is(err, syscall.EIO) {
+				if err := db.Put([]byte("b"), []byte(large), wo); !errors.Is(err, syscall.EIO) {
 					t.Fatalf("put within the reopen interval, options %v: %v", wo, err)
 				}
 			}
 			db.nextReopen.Store(0)
-			if err := db.Put([]byte("b"), []byte("2"), syncWrite); err != nil {
+			if err := db.Put([]byte("b"), []byte(large), syncWrite); err != nil {
 				t.Fatalf("put after the reopen interval: %v", err)
 			}
-			expectValue(t, db, "b", "2")
+			expectValue(t, db, "seed", "0")
+			expectValue(t, db, "b", large)
 		})
 	}
 }
